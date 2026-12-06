@@ -45,6 +45,12 @@ Fast, free, open-source disk space analyzer for Windows — no administrator pri
 1. Grab **`rustdisk.exe`** (or **`rustdisk-windows-x64.zip`**) from the [**Latest Release**](https://github.com/Swibzy64/RustDisk/releases/latest).
 2. Double-click **`rustdisk.exe`** to launch — no installation or admin rights needed.
 
+Or download straight to your Desktop with PowerShell:
+
+```powershell
+irm https://github.com/Swibzy64/RustDisk/releases/latest/download/rustdisk.exe -OutFile "$env:USERPROFILE\Desktop\RustDisk.exe"
+```
+
 ## Shortcuts
 
 <details>
