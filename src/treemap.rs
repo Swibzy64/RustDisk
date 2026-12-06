@@ -377,6 +377,11 @@ pub fn draw_treemap(
                     child.is_dir,
                 ));
             }
+        } else if response.secondary_clicked() {
+            let id = response.id.with("ctx_target");
+            ui.data_mut(|d| {
+                d.remove::<(PathBuf, u64, bool)>(id);
+            });
         }
     }
 

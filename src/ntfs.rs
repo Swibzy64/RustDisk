@@ -73,7 +73,12 @@ mod win {
         };
         let verb = wide("runas");
         let file = wide(&exe.to_string_lossy());
-        let params_str = format!("\"{}\"", target_path.display());
+        let raw = target_path.to_string_lossy();
+        let params_str = if raw.ends_with('\\') {
+            format!("\"{raw}\\\"")
+        } else {
+            format!("\"{raw}\"")
+        };
         let params = wide(&params_str);
         let rc = unsafe {
             ShellExecuteW(
@@ -125,7 +130,7 @@ mod win {
         true
     }
 
-    pub(super) fn parse_data_runs(runs: &[u8]) -> Vec<(u64, u64)> {
+    pub(super) fn parse_data_runs(runs: &[u8]) -> Vec<(Option<u64>, u64)> {
         let mut out = Vec::new();
         let mut pos = 0usize;
         let mut current_lcn: i64 = 0;
@@ -165,8 +170,10 @@ mod win {
                 };
                 current_lcn += delta;
                 if current_lcn >= 0 && cluster_count > 0 {
-                    out.push((current_lcn as u64, cluster_count));
+                    out.push((Some(current_lcn as u64), cluster_count));
                 }
+            } else if cluster_count > 0 {
+                out.push((None, cluster_count));
             }
             pos += off_bytes;
         }
@@ -262,7 +269,7 @@ mod win {
         rec
     }
 
-    fn extract_mft_runs(record0: &mut [u8], sector_size: usize) -> Vec<(u64, u64)> {
+    fn extract_mft_runs(record0: &mut [u8], sector_size: usize) -> Vec<(Option<u64>, u64)> {
         if !apply_usa_fixup(record0, sector_size) {
             return Vec::new();
         }
@@ -431,8 +438,8 @@ mod win {
         let mut runs = extract_mft_runs(&mut rec0, sector_size);
         if runs.is_empty() {
             runs.push((
-                vol_data.MftStartLcn.max(0) as u64,
-                (mft_bytes + cluster_size - 1) / cluster_size,
+                Some(vol_data.MftStartLcn.max(0) as u64),
+                mft_bytes.div_ceil(cluster_size),
             ));
         }
 
@@ -443,13 +450,19 @@ mod win {
         let mut read_buf = Vec::new();
         let mut remaining_mft_bytes = mft_bytes;
 
-        for (lcn, cluster_count) in runs {
+        for (maybe_lcn, cluster_count) in runs {
             if cancel.load(Ordering::Relaxed) || remaining_mft_bytes == 0 {
                 break;
             }
-            let mut extent_offset = lcn * cluster_size;
             let mut extent_bytes = (cluster_count * cluster_size).min(remaining_mft_bytes);
             remaining_mft_bytes -= extent_bytes;
+
+            let Some(lcn) = maybe_lcn else {
+                let skipped_records = (extent_bytes as usize) / record_size;
+                parsed.resize_with(parsed.len() + skipped_records, ParsedRecord::default);
+                continue;
+            };
+            let mut extent_offset = lcn * cluster_size;
 
             while extent_bytes > 0 {
                 if cancel.load(Ordering::Relaxed) {
@@ -683,12 +696,12 @@ mod win {
         }
 
         child_lists.par_iter_mut().for_each(|list| {
-            list.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+            list.sort_unstable_by_key(|c| std::cmp::Reverse(c.size));
         });
-        files.par_sort_unstable_by(|a, b| b.size.cmp(&a.size));
+        files.par_sort_unstable_by_key(|f| std::cmp::Reverse(f.size));
 
         let mut children: HashMap<PathBuf, Vec<Child>> = HashMap::with_capacity(dir_slots.len());
-        for (slot, list) in dir_slots.into_iter().zip(child_lists.into_iter()) {
+        for (slot, list) in dir_slots.into_iter().zip(child_lists) {
             children.insert(slot.path, list);
         }
 
@@ -696,7 +709,7 @@ mod win {
             .into_iter()
             .map(|(ext, (bytes, count))| (ext, bytes, count))
             .collect();
-        ext_stats.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        ext_stats.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
 
         Some(ScanResult {
             root: root_path,
@@ -746,7 +759,7 @@ mod tests {
         // End: 0x00
         let runs = [0x21, 0x08, 0x00, 0x01, 0x11, 0x04, 0xF0, 0x00];
         let decoded = parse_data_runs(&runs);
-        assert_eq!(decoded, vec![(0x0100, 8), (0x0100 - 16, 4)]);
+        assert_eq!(decoded, vec![(Some(0x0100), 8), (Some(0x0100 - 16), 4)]);
     }
 
     #[test]

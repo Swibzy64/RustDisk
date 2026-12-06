@@ -243,7 +243,7 @@ impl ScanResult {
                         if let Some(entry) = siblings.iter_mut().find(|c| c.path == dir) {
                             entry.size = entry.size.saturating_sub(removed_bytes);
                         }
-                        siblings.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+                        siblings.sort_unstable_by_key(|c| std::cmp::Reverse(c.size));
                     }
                     cursor = Some(parent);
                 } else {
@@ -261,7 +261,8 @@ impl ScanResult {
             }
             self.ext_stats
                 .retain(|(_, bytes, count)| *count > 0 || *bytes > 0);
-            self.ext_stats.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            self.ext_stats
+                .sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         }
     }
 }
@@ -625,12 +626,12 @@ pub fn scan(
     }
 
     child_lists.par_iter_mut().for_each(|list| {
-        list.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+        list.sort_unstable_by_key(|c| std::cmp::Reverse(c.size));
     });
-    files.par_sort_unstable_by(|a, b| b.size.cmp(&a.size));
+    files.par_sort_unstable_by_key(|f| std::cmp::Reverse(f.size));
 
     let mut children: HashMap<PathBuf, Vec<Child>> = HashMap::with_capacity(nodes.len());
-    for (node, list) in nodes.into_iter().zip(child_lists.into_iter()) {
+    for (node, list) in nodes.into_iter().zip(child_lists) {
         children.insert(node.path, list);
     }
 
@@ -638,7 +639,7 @@ pub fn scan(
         .into_iter()
         .map(|(ext, (bytes, count))| (ext, bytes, count))
         .collect();
-    ext_stats.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    ext_stats.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
 
     Some(ScanResult {
         root: root.to_path_buf(),
@@ -817,7 +818,7 @@ pub fn find_duplicates(
         }
     }
 
-    groups.sort_unstable_by(|a, b| b.wasted_bytes.cmp(&a.wasted_bytes));
+    groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.wasted_bytes));
     groups
 }
 

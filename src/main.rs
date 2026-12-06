@@ -103,6 +103,7 @@ enum Action {
 }
 
 struct DeleteDone {
+    scan_id: u64,
     items: Vec<(PathBuf, bool)>,
     outcome: Result<(), String>,
 }
@@ -237,8 +238,9 @@ impl App {
         } else {
             self.empty_folders.clear();
         }
-        self.checked
-            .retain(|p| self.size_lookup.contains_key(p) || self.empty_folders.contains(p));
+        self.checked.retain(|p| {
+            self.size_lookup.contains_key(p) || self.empty_folders.binary_search(p).is_ok()
+        });
     }
 
     fn cancel_scan(&mut self) {
@@ -420,44 +422,46 @@ impl App {
                     } else {
                         self.set_status(format!("Moved {count} items to Recycle Bin."), false);
                     }
-                    for (path, is_dir) in &done.items {
-                        if let Some(result) = &mut self.result {
-                            result.remove_path(path, *is_dir);
-                            if let Some(sel) = &self.selected {
-                                if sel.starts_with(path) {
-                                    let fallback = path
-                                        .parent()
-                                        .filter(|p| p.starts_with(&result.root))
-                                        .map(Path::to_path_buf)
-                                        .unwrap_or_else(|| result.root.clone());
-                                    self.selected = Some(fallback);
+                    if done.scan_id == self.scan_id {
+                        for (path, is_dir) in &done.items {
+                            if let Some(result) = &mut self.result {
+                                result.remove_path(path, *is_dir);
+                                if let Some(sel) = &self.selected {
+                                    if sel.starts_with(path) {
+                                        let fallback = path
+                                            .parent()
+                                            .filter(|p| p.starts_with(&result.root))
+                                            .map(Path::to_path_buf)
+                                            .unwrap_or_else(|| result.root.clone());
+                                        self.selected = Some(fallback);
+                                    }
                                 }
                             }
-                        }
-                        if let Some(hits) = &mut self.search_results {
-                            hits.retain(|hit| !hit.0.starts_with(path));
-                        }
-                        if let Some(groups) = &mut self.dup_groups {
-                            for g in groups.iter_mut() {
-                                g.files.retain(|f| !f.starts_with(path));
-                                g.wasted_bytes = if g.files.len() >= 2 {
-                                    g.size * (g.files.len() as u64 - 1)
-                                } else {
-                                    0
-                                };
+                            if let Some(hits) = &mut self.search_results {
+                                hits.retain(|hit| !hit.0.starts_with(path));
                             }
-                            groups.retain(|g| g.files.len() >= 2);
+                            if let Some(groups) = &mut self.dup_groups {
+                                for g in groups.iter_mut() {
+                                    g.files.retain(|f| !f.starts_with(path));
+                                    g.wasted_bytes = if g.files.len() >= 2 {
+                                        g.size * (g.files.len() as u64 - 1)
+                                    } else {
+                                        0
+                                    };
+                                }
+                                groups.retain(|g| g.files.len() >= 2);
+                            }
+                            if self
+                                .highlight
+                                .as_ref()
+                                .is_some_and(|h| h.0.starts_with(path))
+                            {
+                                self.highlight = None;
+                            }
+                            self.checked.retain(|c| !c.starts_with(path));
                         }
-                        if self
-                            .highlight
-                            .as_ref()
-                            .is_some_and(|h| h.0.starts_with(path))
-                        {
-                            self.highlight = None;
-                        }
-                        self.checked.retain(|c| !c.starts_with(path));
+                        self.rebuild_caches();
                     }
-                    self.rebuild_caches();
                     self.drives = list_drives();
                 }
                 Err(error) => {
@@ -578,7 +582,7 @@ impl App {
                 entries.push((dir.clone(), size, true));
             }
         }
-        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        entries.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         entries.truncate(2000);
 
         self.search_results = Some(entries);
@@ -605,10 +609,15 @@ impl App {
                 false,
             );
         }
+        let scan_id = self.scan_id;
         std::thread::spawn(move || {
             let paths: Vec<&Path> = items.iter().map(|(p, _)| p.as_path()).collect();
             let outcome = trash::delete_all(paths).map_err(|e| e.to_string());
-            let _ = tx.send(DeleteDone { items, outcome });
+            let _ = tx.send(DeleteDone {
+                scan_id,
+                items,
+                outcome,
+            });
         });
     }
 
@@ -624,15 +633,29 @@ impl App {
         if self.checked.is_empty() {
             return;
         }
-        let mut items: Vec<(PathBuf, bool)> = Vec::with_capacity(self.checked.len());
-        let mut total_bytes: u64 = 0;
+        let mut raw: Vec<(PathBuf, u64, bool)> = Vec::with_capacity(self.checked.len());
         for p in &self.checked {
             if let Some(&(sz, is_dir)) = self.size_lookup.get(p) {
-                total_bytes += sz;
-                items.push((p.clone(), is_dir));
-            } else if self.empty_folders.contains(p) {
-                items.push((p.clone(), true));
+                raw.push((p.clone(), sz, is_dir));
+            } else if self.empty_folders.binary_search(p).is_ok() {
+                raw.push((p.clone(), 0, true));
             }
+        }
+        // Sort shallowest first and prune descendants of already-selected directories
+        // so trash::delete_all doesn't fail trying to delete a child twice.
+        raw.sort_by_key(|(p, _, _)| p.components().count());
+        let mut items: Vec<(PathBuf, bool)> = Vec::with_capacity(raw.len());
+        let mut selected_dirs: Vec<PathBuf> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for (path, sz, is_dir) in raw {
+            if selected_dirs.iter().any(|d| path.starts_with(d)) {
+                continue;
+            }
+            if is_dir {
+                selected_dirs.push(path.clone());
+            }
+            total_bytes += sz;
+            items.push((path, is_dir));
         }
         if items.is_empty() {
             return;
@@ -948,8 +971,9 @@ impl eframe::App for App {
                         }
                     }
 
-                    if !self.elevated && self.settings.prefer_mft {
-                        if ui
+                    if !self.elevated
+                        && self.settings.prefer_mft
+                        && ui
                             .button(
                                 RichText::new("MFT Admin")
                                     .color(Color32::from_rgb(140, 200, 255)),
@@ -958,9 +982,8 @@ impl eframe::App for App {
                                 "Restart RustDisk as Administrator to read the NTFS $MFT directly (1–3s full drive scans)",
                             )
                             .clicked()
-                        {
-                            action = Some(Action::RelaunchAdmin);
-                        }
+                    {
+                        action = Some(Action::RelaunchAdmin);
                     }
 
                     let fast_btn = egui::Button::new(
@@ -2153,7 +2176,7 @@ fn main() -> eframe::Result<()> {
                     .iter()
                     .filter(|file| file.path.to_string_lossy().to_lowercase().contains(&needle))
                     .collect();
-                hits.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+                hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.size));
                 println!(
                     "\n{} matches for \"{}\" (largest first):",
                     hits.len(),
@@ -2172,9 +2195,15 @@ fn main() -> eframe::Result<()> {
 
     let settings = AppSettings::load();
     let initial_path = std::env::args().nth(1).and_then(|arg| {
-        let candidate = PathBuf::from(arg.trim_matches('"'));
+        let trimmed = arg.trim().trim_matches('"');
+        let normalized = if trimmed.len() == 2 && trimmed.ends_with(':') {
+            format!("{trimmed}\\")
+        } else {
+            trimmed.to_string()
+        };
+        let candidate = PathBuf::from(&normalized);
         if candidate.is_dir() {
-            Some(candidate.display().to_string())
+            Some(normalized)
         } else {
             None
         }
