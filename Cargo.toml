@@ -1,0 +1,27 @@
+[package]
+name = "rustdisk"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Fast Windows disk space analyzer with an interactive squarified treemap, written in Rust"
+keywords = ["disk-usage", "treemap", "wiztree", "windows", "storage"]
+categories = ["filesystem", "gui", "command-line-utilities"]
+
+[dependencies]
+eframe = "0.38"
+egui = "0.38"
+rfd = "0.18"
+trash = "5"
+rayon = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_WindowsProgramming",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
