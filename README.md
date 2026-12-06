@@ -34,11 +34,11 @@ Fast, free, open-source disk space analyzer for Windows — no administrator pri
 ## Features
 
 - **One-click drive switching** — **This PC** overview plus an always-visible top drive bar showing volume labels, usage bars, and free space for every connected drive
-- **Parallel scanning** — walks directories across all CPU cores with `rayon`, live `files / bytes / time` progress, and instant **Cancel**
+- **Win32 Fast + optional NTFS `$MFT` engine** — parallel `FindFirstFileExW` scanning by default (no admin needed), plus optional **MFT Admin** mode (`1–3s` raw NTFS `$MFT` drive scans)
 - **Interactive squarified treemap** — proportional color-coded blocks with hover tooltips, click-to-select sync, double-click drill-down, right-click context menu, and tiny-item grouping
-- **4 instant views** — **Folders**, **Largest files** (top 500), **File types** (`.mp4`, `.iso`, …), and **Search** (`Ctrl+F`, top 2,000 results)
-- **Fast & safe cleanup** — non-blocking background delete to the Windows **Recycle Bin** with live size & treemap updates; toggle **Fast delete** (or hold `Shift+Del`) to skip confirmation
-- **Smooth navigation** — **Back**, **Forward**, **Up**, clickable breadcrumbs, **Export CSV**, and a standalone GUI binary with no console window
+- **6 instant views** — **Folders**, **Largest**, **Types**, **Duplicates** (size + content hash), **Empty** folders, and **Search** (`Ctrl+F`)
+- **Multi-select bulk cleanup** — check multiple files, duplicate copies, or empty folders and move them to the **Recycle Bin** in one click; toggle **Fast delete** (or hold `Shift+Del`) to skip confirmation
+- **Windows integration** — one-click **"Scan with RustDisk"** Explorer right-click menu, persistent settings & window size, and automatic GitHub update notifications
 
 ## Download
 
@@ -119,9 +119,9 @@ cargo run -- --scan "C:\Users" --find ".iso"
 <details>
 <summary><strong>Architecture overview</strong></summary>
 
-- `scanner::scan` walks directories in parallel via `std::fs::read_dir` + `rayon`, skipping symlinks and NTFS junctions to prevent cycles and double counting
+- `scanner::scan` uses direct Win32 `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) with `rayon` parallelism, or `ntfs::try_scan_ntfs` to read the raw `$MFT` sequentially when elevated
 - Directory totals are rolled up bottom-up in a single linear pass by depth bucket, and file/folder lists are sorted in parallel
-- The in-memory index makes tab switching, folder drill-down, search, and live deletion updates instantaneous
+- Duplicate detection filters by exact size, 4 KB head+tail quick hash, full streaming 128-bit hash, and byte-for-byte confirmation
 - The GUI uses `eframe`/`egui` with virtualized list rendering (`ScrollArea::show_rows`) and a squarified treemap layout
 
 </details>

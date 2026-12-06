@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -143,9 +145,27 @@ pub struct ScanResult {
     pub ext_stats: Vec<(String, u64, u64)>,
     pub elapsed: Duration,
     pub errors: u64,
+    pub scan_mode: &'static str,
 }
 
 impl ScanResult {
+    /// Returns all directories inside `root` that contain zero items.
+    pub fn empty_folders(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .children
+            .iter()
+            .filter_map(|(dir, list)| {
+                if list.is_empty() && dir != &self.root {
+                    Some(dir.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Removes a deleted file or folder from the in-memory index and subtracts
     /// its bytes from all ancestor folder totals so UI sizes stay accurate.
     pub fn remove_path(&mut self, target: &Path, is_dir: bool) {
@@ -213,7 +233,6 @@ impl ScanResult {
         self.dir_count = self.dir_count.saturating_sub(removed_dirs);
 
         if removed_bytes > 0 {
-            // Walk up from target.parent() to root, updating each ancestor's entry in its parent.
             let mut cursor = target.parent();
             while let Some(dir) = cursor {
                 if dir == self.root {
@@ -254,21 +273,112 @@ struct DirNode {
     files: Vec<(PathBuf, u64)>,
 }
 
+#[derive(Default)]
 struct WalkBatch {
     nodes: Vec<DirNode>,
     errors: u64,
 }
 
-impl Default for WalkBatch {
-    fn default() -> Self {
-        Self {
-            nodes: Vec::new(),
-            errors: 0,
+const MAX_DEPTH: u16 = 128;
+
+#[cfg(windows)]
+fn read_dir_entries(
+    dir: &Path,
+    subdirs: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, u64)>,
+    dir_bytes: &mut u64,
+) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if !pattern.ends_with(&[b'\\' as u16]) && !pattern.ends_with(&[b'/' as u16]) {
+        pattern.push(b'\\' as u16);
+    }
+    pattern.push(b'*' as u16);
+    pattern.push(0);
+
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return false;
+    }
+
+    loop {
+        let name_slice = &data.cFileName;
+        let len = name_slice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(name_slice.len());
+        let is_dot = (len == 1 && name_slice[0] == b'.' as u16)
+            || (len == 2 && name_slice[0] == b'.' as u16 && name_slice[1] == b'.' as u16);
+
+        if !is_dot && (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            let name = OsString::from_wide(&name_slice[..len]);
+            let child_path = dir.join(name);
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                subdirs.push(child_path);
+            } else {
+                let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                *dir_bytes += size;
+                files.push((child_path, size));
+            }
+        }
+
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break;
         }
     }
+
+    unsafe { FindClose(handle) };
+    true
 }
 
-const MAX_DEPTH: u16 = 128;
+#[cfg(not(windows))]
+fn read_dir_entries(
+    dir: &Path,
+    subdirs: &mut Vec<PathBuf>,
+    files: &mut Vec<(PathBuf, u64)>,
+    dir_bytes: &mut u64,
+) -> bool {
+    let Ok(reader) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in reader.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            subdirs.push(path);
+        } else if ft.is_file() {
+            if let Ok(md) = entry.metadata() {
+                let size = md.len();
+                *dir_bytes += size;
+                files.push((path, size));
+            }
+        }
+    }
+    true
+}
 
 fn collect_dir(
     dir: &Path,
@@ -282,57 +392,15 @@ fn collect_dir(
         return;
     }
 
-    let reader = match std::fs::read_dir(dir) {
-        Ok(reader) => reader,
-        Err(_) => {
-            local.errors += 1;
-            return;
-        }
-    };
-
     let mut subdirs: Vec<PathBuf> = Vec::new();
     let mut files: Vec<(PathBuf, u64)> = Vec::new();
     let mut dir_bytes: u64 = 0;
 
-    for entry in reader {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => {
-                local.errors += 1;
-                continue;
-            }
-        };
-
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(_) => {
-                local.errors += 1;
-                continue;
-            }
-        };
-
-        // Skip symlinks and NTFS junctions so we never double-count or loop.
-        if file_type.is_symlink() {
-            continue;
-        }
-
-        let path = entry.path();
-        if file_type.is_dir() {
-            subdirs.push(path);
-        } else if file_type.is_file() {
-            let size = match entry.metadata() {
-                Ok(metadata) => metadata.len(),
-                Err(_) => {
-                    local.errors += 1;
-                    continue;
-                }
-            };
-            dir_bytes += size;
-            files.push((path, size));
-        }
+    if !read_dir_entries(dir, &mut subdirs, &mut files, &mut dir_bytes) {
+        local.errors += 1;
+        return;
     }
 
-    // Batch progress updates once per directory to avoid cross-core atomic contention.
     if !files.is_empty() {
         progress
             .files
@@ -361,7 +429,6 @@ fn collect_dir(
         return;
     }
 
-    // Continue the first branch in `local` and fan out the rest across Rayon workers.
     let (first, rest) = (&subdirs[0], &subdirs[1..]);
     rayon::join(
         || collect_dir(first, depth + 1, progress, cancel, local, sink),
@@ -390,7 +457,25 @@ fn ext_key(path: &Path) -> String {
     }
 }
 
-pub fn scan(root: &Path, progress: Arc<Progress>, cancel: Arc<AtomicBool>) -> Option<ScanResult> {
+pub fn scan(
+    root: &Path,
+    progress: Arc<Progress>,
+    cancel: Arc<AtomicBool>,
+    prefer_mft: bool,
+) -> Option<ScanResult> {
+    if prefer_mft {
+        if let Some(mft_result) = crate::ntfs::try_scan_ntfs(root, &progress, &cancel) {
+            return Some(mft_result);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Reset progress counters before fallback if MFT attempt partially incremented them.
+        progress.files.store(0, Ordering::Relaxed);
+        progress.dirs.store(0, Ordering::Relaxed);
+        progress.bytes.store(0, Ordering::Relaxed);
+    }
+
     let start = Instant::now();
     let mut root_batch = WalkBatch::default();
     let sink = Mutex::new(Vec::new());
@@ -412,6 +497,12 @@ pub fn scan(root: &Path, progress: Arc<Progress>, cancel: Arc<AtomicBool>) -> Op
         nodes.extend(batch.nodes);
     }
 
+    let scan_mode = if cfg!(windows) {
+        "Win32 Fast"
+    } else {
+        "Standard"
+    };
+
     if nodes.is_empty() {
         return Some(ScanResult {
             root: root.to_path_buf(),
@@ -423,13 +514,12 @@ pub fn scan(root: &Path, progress: Arc<Progress>, cancel: Arc<AtomicBool>) -> Op
             ext_stats: Vec::new(),
             elapsed: start.elapsed(),
             errors,
+            scan_mode,
         });
     }
 
     let dir_count = nodes.len().saturating_sub(1) as u64;
 
-    // Index every directory path once; files stay grouped inside their owning DirNode
-    // so we never hash or allocate parent paths per file.
     let mut dir_index: HashMap<&Path, usize> = HashMap::with_capacity(nodes.len());
     let mut max_depth: usize = 0;
     for (index, node) in nodes.iter().enumerate() {
@@ -455,7 +545,6 @@ pub fn scan(root: &Path, progress: Arc<Progress>, cancel: Arc<AtomicBool>) -> Op
         }
     }
 
-    // Bottom-up roll-up in O(dirs) by depth bucket — no sorting or component parsing.
     for depth in (1..=max_depth).rev() {
         for &index in &buckets[depth] {
             let size = totals[index];
@@ -468,7 +557,6 @@ pub fn scan(root: &Path, progress: Arc<Progress>, cancel: Arc<AtomicBool>) -> Op
 
     let total_bytes = totals[0];
 
-    // Pre-allocate child vectors per directory, then attach subdirs and direct files.
     let mut child_lists: Vec<Vec<Child>> = nodes
         .iter()
         .map(|node| Vec::with_capacity(node.files.len()))
@@ -536,7 +624,6 @@ pub fn scan(root: &Path, progress: Arc<Progress>, cancel: Arc<AtomicBool>) -> Op
         }
     }
 
-    // Sort all child lists and global files in parallel.
     child_lists.par_iter_mut().for_each(|list| {
         list.sort_unstable_by(|a, b| b.size.cmp(&a.size));
     });
@@ -563,7 +650,175 @@ pub fn scan(root: &Path, progress: Arc<Progress>, cancel: Arc<AtomicBool>) -> Op
         ext_stats,
         elapsed: start.elapsed(),
         errors,
+        scan_mode,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate File Finder
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct DuplicateGroup {
+    pub size: u64,
+    pub wasted_bytes: u64,
+    pub files: Vec<PathBuf>,
+}
+
+fn fnv1a_128_update(h: &mut (u64, u64), bytes: &[u8]) {
+    for &b in bytes {
+        h.0 ^= b as u64;
+        h.0 = h.0.wrapping_mul(0x100000001b3);
+        h.1 =
+            h.1.wrapping_add((b as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        h.1 = h.1.rotate_left(13) ^ h.0;
+    }
+}
+
+fn quick_hash(path: &Path, size: u64) -> Option<(u64, u64)> {
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let mut h = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
+    let n = f.read(&mut buf).ok()?;
+    fnv1a_128_update(&mut h, &buf[..n]);
+    if size > 4096 {
+        let tail_start = size.saturating_sub(4096);
+        f.seek(SeekFrom::Start(tail_start)).ok()?;
+        let n2 = f.read(&mut buf).ok()?;
+        fnv1a_128_update(&mut h, &buf[..n2]);
+    }
+    Some(h)
+}
+
+fn full_hash(path: &Path) -> Option<(u64, u64)> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 65536];
+    let mut h = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        fnv1a_128_update(&mut h, &buf[..n]);
+    }
+    Some(h)
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let mut ba = vec![0u8; 65536];
+    let mut bb = vec![0u8; 65536];
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut ba), fb.read(&mut bb)) else {
+            return false;
+        };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
+pub fn find_duplicates(
+    files: &[FileEntry],
+    min_size: u64,
+    cancel: &AtomicBool,
+    checked_count: &AtomicU64,
+) -> Vec<DuplicateGroup> {
+    let mut by_size: HashMap<u64, Vec<&Path>> = HashMap::new();
+    for f in files {
+        if f.size >= min_size && f.size > 0 {
+            by_size.entry(f.size).or_default().push(f.path.as_path());
+        }
+    }
+
+    let size_candidates: Vec<(u64, Vec<&Path>)> = by_size
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 2)
+        .collect();
+
+    // Stage 1: quick head+tail hash in parallel
+    let quick_hashed: Vec<(u64, (u64, u64), PathBuf)> = size_candidates
+        .par_iter()
+        .flat_map_iter(|(size, paths)| {
+            paths.iter().filter_map(move |p| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                checked_count.fetch_add(1, Ordering::Relaxed);
+                quick_hash(p, *size).map(|qh| (*size, qh, p.to_path_buf()))
+            })
+        })
+        .collect();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let mut by_quick: HashMap<(u64, (u64, u64)), Vec<PathBuf>> = HashMap::new();
+    for (sz, qh, p) in quick_hashed {
+        by_quick.entry((sz, qh)).or_default().push(p);
+    }
+
+    let quick_candidates: Vec<(u64, Vec<PathBuf>)> = by_quick
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 2)
+        .map(|((sz, _), list)| (sz, list))
+        .collect();
+
+    // Stage 2: full streaming hash + byte-for-byte confirmation
+    let full_hashed: Vec<(u64, (u64, u64), PathBuf)> = quick_candidates
+        .par_iter()
+        .flat_map_iter(|(size, paths)| {
+            paths.iter().filter_map(move |p| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                full_hash(p).map(|fh| (*size, fh, p.to_path_buf()))
+            })
+        })
+        .collect();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let mut by_full: HashMap<(u64, (u64, u64)), Vec<PathBuf>> = HashMap::new();
+    for (sz, fh, p) in full_hashed {
+        by_full.entry((sz, fh)).or_default().push(p);
+    }
+
+    let mut groups: Vec<DuplicateGroup> = Vec::new();
+    for ((size, _), mut paths) in by_full {
+        if paths.len() < 2 {
+            continue;
+        }
+        paths.sort_unstable();
+        let leader = paths[0].clone();
+        let mut confirmed = vec![leader.clone()];
+        for other in paths.into_iter().skip(1) {
+            if files_identical(&leader, &other) {
+                confirmed.push(other);
+            }
+        }
+        if confirmed.len() >= 2 {
+            let wasted_bytes = size * (confirmed.len() as u64 - 1);
+            groups.push(DuplicateGroup {
+                size,
+                wasted_bytes,
+                files: confirmed,
+            });
+        }
+    }
+
+    groups.sort_unstable_by(|a, b| b.wasted_bytes.cmp(&a.wasted_bytes));
+    groups
 }
 
 pub fn human_size(bytes: u64) -> String {

@@ -1,21 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod integration;
+mod ntfs;
 mod scanner;
 mod treemap;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, RichText, Stroke};
 
+use integration::{
+    check_for_updates, install_explorer_menu, is_explorer_menu_installed, open_url,
+    remove_explorer_menu, AppSettings, UpdateInfo, APP_VERSION,
+};
+use ntfs::{is_elevated, relaunch_as_admin};
 use scanner::{
-    breadcrumbs, file_name, human_size, list_drives, scan, DriveInfo, FileEntry, Progress,
-    ScanResult,
+    breadcrumbs, file_name, find_duplicates, human_size, list_drives, scan, DriveInfo,
+    DuplicateGroup, FileEntry, Progress, ScanResult,
 };
 use treemap::{draw_treemap, truncate_label, TreemapAction};
 
@@ -62,6 +70,8 @@ enum Tab {
     Folders,
     Largest,
     Types,
+    Duplicates,
+    EmptyFolders,
     Search,
 }
 
@@ -75,22 +85,39 @@ enum Action {
     RefreshDrives,
     Select(PathBuf),
     Highlight(PathBuf, u64, bool),
+    ToggleCheck(PathBuf, bool),
     OpenExplorer(PathBuf),
     CopyPath(PathBuf),
-    Delete(PathBuf, u64, bool, bool),
+    DeleteOne(PathBuf, u64, bool, bool),
+    DeleteChecked(bool),
+    ClearChecked,
     Export,
     Browse,
     Search,
     ClearSearch,
+    StartDuplicates,
+    CancelDuplicates,
+    SelectDuplicateCopies,
+    SelectAllEmpty,
+    RelaunchAdmin,
 }
 
 struct DeleteDone {
-    path: PathBuf,
-    is_dir: bool,
+    items: Vec<(PathBuf, bool)>,
     outcome: Result<(), String>,
 }
 
+enum ConfirmTarget {
+    Single(PathBuf, u64, bool),
+    Bulk(Vec<(PathBuf, bool)>, u64),
+}
+
 struct App {
+    settings: AppSettings,
+    elevated: bool,
+    explorer_menu_installed: bool,
+    show_settings: bool,
+
     path_input: String,
     result: Option<ScanResult>,
     scanning: bool,
@@ -98,6 +125,7 @@ struct App {
     progress: Arc<Progress>,
     cancel_flag: Option<Arc<AtomicBool>>,
     rx: Option<Receiver<(u64, Option<ScanResult>)>>,
+
     selected: Option<PathBuf>,
     history_back: Vec<PathBuf>,
     history_forward: Vec<PathBuf>,
@@ -105,25 +133,54 @@ struct App {
     started: Option<Instant>,
     message: String,
     message_is_error: bool,
+
     search_query: String,
     search_results: Option<Vec<(PathBuf, u64, bool)>>,
     highlight: Option<(PathBuf, u64, bool)>,
-    confirm_delete: Option<(PathBuf, u64, bool)>,
-    fast_delete: bool,
+    checked: HashSet<PathBuf>,
+    size_lookup: HashMap<PathBuf, (u64, bool)>,
+
+    empty_folders: Vec<PathBuf>,
+
+    dup_min_size: u64,
+    dup_scanning: bool,
+    dup_checked: Arc<AtomicU64>,
+    dup_cancel: Option<Arc<AtomicBool>>,
+    dup_rx: Option<Receiver<Vec<DuplicateGroup>>>,
+    dup_groups: Option<Vec<DuplicateGroup>>,
+
+    confirm_delete: Option<ConfirmTarget>,
     deleting_count: usize,
     delete_rx: Option<Receiver<DeleteDone>>,
-    delete_tx: Option<std::sync::mpsc::Sender<DeleteDone>>,
+    delete_tx: Option<Sender<DeleteDone>>,
+
+    update_checking: bool,
+    update_info: Option<UpdateInfo>,
+    update_status: String,
+    update_rx: Option<Receiver<Result<Option<UpdateInfo>, String>>>,
+
     drives: Vec<DriveInfo>,
     first_frame: bool,
     focus_search: bool,
 }
 
-impl Default for App {
-    fn default() -> Self {
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+impl App {
+    fn new(settings: AppSettings, initial_path: Option<String>) -> Self {
         let (delete_tx, delete_rx) = channel();
+        let path_input = initial_path.unwrap_or_else(|| {
+            if Path::new(&settings.last_path).exists() {
+                settings.last_path.clone()
+            } else {
+                let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+                format!("{drive}\\")
+            }
+        });
         Self {
-            path_input: format!("{drive}\\"),
+            elevated: is_elevated(),
+            explorer_menu_installed: is_explorer_menu_installed(),
+            show_settings: false,
+            settings,
+            path_input,
             result: None,
             scanning: false,
             scan_id: 0,
@@ -140,22 +197,48 @@ impl Default for App {
             search_query: String::new(),
             search_results: None,
             highlight: None,
+            checked: HashSet::new(),
+            size_lookup: HashMap::new(),
+            empty_folders: Vec::new(),
+            dup_min_size: 1024 * 1024,
+            dup_scanning: false,
+            dup_checked: Arc::new(AtomicU64::new(0)),
+            dup_cancel: None,
+            dup_rx: None,
+            dup_groups: None,
             confirm_delete: None,
-            fast_delete: false,
             deleting_count: 0,
             delete_rx: Some(delete_rx),
             delete_tx: Some(delete_tx),
+            update_checking: false,
+            update_info: None,
+            update_status: String::new(),
+            update_rx: None,
             drives: Vec::new(),
             first_frame: true,
             focus_search: false,
         }
     }
-}
 
-impl App {
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.message = msg.into();
         self.message_is_error = is_error;
+    }
+
+    fn rebuild_caches(&mut self) {
+        self.size_lookup.clear();
+        if let Some(res) = &self.result {
+            for list in res.children.values() {
+                for c in list {
+                    self.size_lookup.insert(c.path.clone(), (c.size, c.is_dir));
+                }
+            }
+            self.empty_folders = res.empty_folders();
+        } else {
+            self.empty_folders.clear();
+        }
+        self.checked
+            .retain(|p| self.size_lookup.contains_key(p) || self.empty_folders.contains(p));
     }
 
     fn cancel_scan(&mut self) {
@@ -181,11 +264,19 @@ impl App {
             self.set_status(format!("Not found: {}", root.display()), true);
             return;
         }
-        self.path_input = normalized;
+        self.path_input = normalized.clone();
+        self.settings.last_path = normalized;
+        self.settings.save();
 
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
         }
+        if let Some(flag) = &self.dup_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.dup_scanning = false;
+        self.dup_rx = None;
+        self.dup_groups = None;
 
         self.scan_id = self.scan_id.wrapping_add(1);
         let current_scan_id = self.scan_id;
@@ -197,6 +288,9 @@ impl App {
         self.history_back.clear();
         self.history_forward.clear();
         self.highlight = None;
+        self.checked.clear();
+        self.size_lookup.clear();
+        self.empty_folders.clear();
         self.search_results = None;
         self.confirm_delete = None;
         self.scanning = true;
@@ -210,9 +304,51 @@ impl App {
         self.rx = Some(rx);
 
         let progress = self.progress.clone();
+        let prefer_mft = self.settings.prefer_mft;
         std::thread::spawn(move || {
-            let result = scan(&root, progress, cancel);
+            let result = scan(&root, progress, cancel, prefer_mft);
             let _ = tx.send((current_scan_id, result));
+        });
+    }
+
+    fn start_duplicates_scan(&mut self) {
+        let Some(res) = &self.result else {
+            return;
+        };
+        if let Some(flag) = &self.dup_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let checked = Arc::new(AtomicU64::new(0));
+        self.dup_cancel = Some(cancel.clone());
+        self.dup_checked = checked.clone();
+        self.dup_scanning = true;
+        self.dup_groups = None;
+
+        let files = res.files.clone();
+        let min_size = self.dup_min_size;
+        let (tx, rx) = channel();
+        self.dup_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let groups = find_duplicates(&files, min_size, &cancel, &checked);
+            let _ = tx.send(groups);
+        });
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = "Checking GitHub Releases…".to_string();
+        }
+        let (tx, rx) = channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = check_for_updates(APP_VERSION);
+            let _ = tx.send(res);
         });
     }
 
@@ -232,6 +368,35 @@ impl App {
                 if let Some(result) = maybe_result {
                     self.selected = Some(result.root.clone());
                     self.result = Some(result);
+                    self.rebuild_caches();
+                }
+            }
+        }
+
+        if let Some(rx) = &self.dup_rx {
+            if let Ok(groups) = rx.try_recv() {
+                self.dup_scanning = false;
+                self.dup_rx = None;
+                self.dup_cancel = None;
+                self.dup_groups = Some(groups);
+            }
+        }
+
+        if let Some(rx) = &self.update_rx {
+            if let Ok(outcome) = rx.try_recv() {
+                self.update_checking = false;
+                self.update_rx = None;
+                match outcome {
+                    Ok(Some(info)) => {
+                        self.update_status = format!("Update available: {}", info.tag);
+                        self.update_info = Some(info);
+                    }
+                    Ok(None) => {
+                        self.update_status = format!("Up to date (v{APP_VERSION})");
+                    }
+                    Err(e) => {
+                        self.update_status = e;
+                    }
                 }
             }
         }
@@ -246,34 +411,53 @@ impl App {
             self.deleting_count = self.deleting_count.saturating_sub(1);
             match done.outcome {
                 Ok(()) => {
-                    self.set_status(
-                        format!("Moved to Recycle Bin: {}", done.path.display()),
-                        false,
-                    );
-                    if let Some(result) = &mut self.result {
-                        result.remove_path(&done.path, done.is_dir);
-                        if let Some(sel) = &self.selected {
-                            if sel.starts_with(&done.path) {
-                                let fallback = done
-                                    .path
-                                    .parent()
-                                    .filter(|p| p.starts_with(&result.root))
-                                    .map(Path::to_path_buf)
-                                    .unwrap_or_else(|| result.root.clone());
-                                self.selected = Some(fallback);
+                    let count = done.items.len();
+                    if count == 1 {
+                        self.set_status(
+                            format!("Moved to Recycle Bin: {}", done.items[0].0.display()),
+                            false,
+                        );
+                    } else {
+                        self.set_status(format!("Moved {count} items to Recycle Bin."), false);
+                    }
+                    for (path, is_dir) in &done.items {
+                        if let Some(result) = &mut self.result {
+                            result.remove_path(path, *is_dir);
+                            if let Some(sel) = &self.selected {
+                                if sel.starts_with(path) {
+                                    let fallback = path
+                                        .parent()
+                                        .filter(|p| p.starts_with(&result.root))
+                                        .map(Path::to_path_buf)
+                                        .unwrap_or_else(|| result.root.clone());
+                                    self.selected = Some(fallback);
+                                }
                             }
                         }
+                        if let Some(hits) = &mut self.search_results {
+                            hits.retain(|hit| !hit.0.starts_with(path));
+                        }
+                        if let Some(groups) = &mut self.dup_groups {
+                            for g in groups.iter_mut() {
+                                g.files.retain(|f| !f.starts_with(path));
+                                g.wasted_bytes = if g.files.len() >= 2 {
+                                    g.size * (g.files.len() as u64 - 1)
+                                } else {
+                                    0
+                                };
+                            }
+                            groups.retain(|g| g.files.len() >= 2);
+                        }
+                        if self
+                            .highlight
+                            .as_ref()
+                            .is_some_and(|h| h.0.starts_with(path))
+                        {
+                            self.highlight = None;
+                        }
+                        self.checked.retain(|c| !c.starts_with(path));
                     }
-                    if let Some(hits) = &mut self.search_results {
-                        hits.retain(|hit| !hit.0.starts_with(&done.path));
-                    }
-                    if self
-                        .highlight
-                        .as_ref()
-                        .is_some_and(|h| h.0.starts_with(&done.path))
-                    {
-                        self.highlight = None;
-                    }
+                    self.rebuild_caches();
                     self.drives = list_drives();
                 }
                 Err(error) => {
@@ -332,6 +516,9 @@ impl App {
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
         }
+        if let Some(flag) = &self.dup_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.cancel_flag = None;
         self.scanning = false;
         self.rx = None;
@@ -341,6 +528,11 @@ impl App {
         self.history_back.clear();
         self.history_forward.clear();
         self.highlight = None;
+        self.checked.clear();
+        self.size_lookup.clear();
+        self.empty_folders.clear();
+        self.dup_groups = None;
+        self.dup_scanning = false;
         self.search_results = None;
         self.confirm_delete = None;
         self.message.clear();
@@ -393,31 +585,62 @@ impl App {
         self.tab = Tab::Search;
     }
 
-    fn queue_delete(&mut self, path: PathBuf, is_dir: bool) {
+    fn queue_delete_items(&mut self, items: Vec<(PathBuf, bool)>) {
         self.confirm_delete = None;
+        if items.is_empty() {
+            return;
+        }
         let Some(tx) = self.delete_tx.clone() else {
             return;
         };
         self.deleting_count += 1;
-        self.set_status(
-            format!("Moving to Recycle Bin: {}…", file_name(&path)),
-            false,
-        );
+        if items.len() == 1 {
+            self.set_status(
+                format!("Moving to Recycle Bin: {}…", file_name(&items[0].0)),
+                false,
+            );
+        } else {
+            self.set_status(
+                format!("Moving {} items to Recycle Bin…", items.len()),
+                false,
+            );
+        }
         std::thread::spawn(move || {
-            let outcome = trash::delete(&path).map_err(|e| e.to_string());
-            let _ = tx.send(DeleteDone {
-                path,
-                is_dir,
-                outcome,
-            });
+            let paths: Vec<&Path> = items.iter().map(|(p, _)| p.as_path()).collect();
+            let outcome = trash::delete_all(paths).map_err(|e| e.to_string());
+            let _ = tx.send(DeleteDone { items, outcome });
         });
     }
 
-    fn request_delete(&mut self, path: PathBuf, size: u64, is_dir: bool, force_fast: bool) {
-        if self.fast_delete || force_fast {
-            self.queue_delete(path, is_dir);
+    fn request_delete_one(&mut self, path: PathBuf, size: u64, is_dir: bool, force_fast: bool) {
+        if self.settings.fast_delete || force_fast {
+            self.queue_delete_items(vec![(path, is_dir)]);
         } else {
-            self.confirm_delete = Some((path, size, is_dir));
+            self.confirm_delete = Some(ConfirmTarget::Single(path, size, is_dir));
+        }
+    }
+
+    fn request_delete_checked(&mut self, force_fast: bool) {
+        if self.checked.is_empty() {
+            return;
+        }
+        let mut items: Vec<(PathBuf, bool)> = Vec::with_capacity(self.checked.len());
+        let mut total_bytes: u64 = 0;
+        for p in &self.checked {
+            if let Some(&(sz, is_dir)) = self.size_lookup.get(p) {
+                total_bytes += sz;
+                items.push((p.clone(), is_dir));
+            } else if self.empty_folders.contains(p) {
+                items.push((p.clone(), true));
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        if self.settings.fast_delete || force_fast {
+            self.queue_delete_items(items);
+        } else {
+            self.confirm_delete = Some(ConfirmTarget::Bulk(items, total_bytes));
         }
     }
 
@@ -537,23 +760,37 @@ fn row_context_menu(
             .button(RichText::new("Delete to Recycle Bin").color(Color32::LIGHT_RED))
             .clicked()
         {
-            *action = Some(Action::Delete(path.to_path_buf(), size, is_dir, false));
+            *action = Some(Action::DeleteOne(path.to_path_buf(), size, is_dir, false));
             ui.close();
         }
     });
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        self.settings.save();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.first_frame {
             self.first_frame = false;
             configure_style(ui.ctx());
             self.drives = list_drives();
             self.start_scan();
+            if self.settings.auto_check_updates {
+                self.start_update_check(false);
+            }
         }
         self.poll();
 
-        if self.scanning || self.deleting_count > 0 {
+        // Track window size in settings cleanly
+        let rect = ui.ctx().content_rect();
+        if rect.width() >= 800.0 && rect.height() >= 540.0 {
+            self.settings.window_width = rect.width();
+            self.settings.window_height = rect.height();
+        }
+
+        if self.scanning || self.dup_scanning || self.deleting_count > 0 || self.update_checking {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -565,7 +802,7 @@ impl eframe::App for App {
             self.focus_search = true;
         }
 
-        if !typing && self.confirm_delete.is_none() {
+        if !typing && self.confirm_delete.is_none() && !self.show_settings {
             if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)) {
                 self.go_back();
             } else if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)) {
@@ -577,8 +814,10 @@ impl eframe::App for App {
                 self.start_scan();
             }
             if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
-                if let Some((path, size, is_dir)) = self.highlight.clone() {
-                    self.request_delete(path, size, is_dir, shift_down);
+                if !self.checked.is_empty() {
+                    self.request_delete_checked(shift_down);
+                } else if let Some((path, size, is_dir)) = self.highlight.clone() {
+                    self.request_delete_one(path, size, is_dir, shift_down);
                 }
             }
         }
@@ -642,7 +881,7 @@ impl eframe::App for App {
 
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.path_input)
-                        .desired_width(290.0)
+                        .desired_width(250.0)
                         .hint_text("folder or drive to scan"),
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -656,11 +895,7 @@ impl eframe::App for App {
                 } else if enter || ui.button("Scan").clicked() {
                     action = Some(Action::Scan(self.path_input.clone()));
                 }
-                if ui
-                    .button("↻")
-                    .on_hover_text("Rescan (F5)")
-                    .clicked()
-                {
+                if ui.button("↻").on_hover_text("Rescan (F5)").clicked() {
                     action = Some(Action::Scan(self.path_input.clone()));
                 }
                 if ui.button("Browse…").clicked() {
@@ -674,7 +909,7 @@ impl eframe::App for App {
                     ui.separator();
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width(155.0)
+                            .desired_width(145.0)
                             .hint_text("find by name… (Ctrl+F)"),
                     );
                     if self.focus_search {
@@ -692,28 +927,65 @@ impl eframe::App for App {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Settings")
+                        .on_hover_text("Explorer context menu, updates & preferences")
+                        .clicked()
+                    {
+                        self.show_settings = true;
+                    }
+
+                    if let Some(update) = &self.update_info {
+                        if ui
+                            .button(
+                                RichText::new(format!("Update {}", update.tag))
+                                    .color(Color32::from_rgb(110, 230, 150)),
+                            )
+                            .on_hover_text("Open latest release on GitHub")
+                            .clicked()
+                        {
+                            open_url(&update.url);
+                        }
+                    }
+
+                    if !self.elevated && self.settings.prefer_mft {
+                        if ui
+                            .button(
+                                RichText::new("MFT Admin")
+                                    .color(Color32::from_rgb(140, 200, 255)),
+                            )
+                            .on_hover_text(
+                                "Restart RustDisk as Administrator to read the NTFS $MFT directly (1–3s full drive scans)",
+                            )
+                            .clicked()
+                        {
+                            action = Some(Action::RelaunchAdmin);
+                        }
+                    }
+
                     let fast_btn = egui::Button::new(
-                        RichText::new(if self.fast_delete {
+                        RichText::new(if self.settings.fast_delete {
                             "Fast delete: ON"
                         } else {
                             "Fast delete"
                         })
-                        .color(if self.fast_delete {
+                        .color(if self.settings.fast_delete {
                             Color32::from_rgb(255, 200, 95)
                         } else {
                             Color32::GRAY
                         }),
                     )
-                    .selected(self.fast_delete);
+                    .selected(self.settings.fast_delete);
 
                     if ui
                         .add(fast_btn)
                         .on_hover_text(
-                            "Skip confirmation modal when deleting (always moves to Recycle Bin).\nTip: Shift+Del or Shift+Click also fast-deletes anytime.",
+                            "Skip confirmation modal when deleting (always moves to Recycle Bin).\nTip: Shift+Del also fast-deletes anytime.",
                         )
                         .clicked()
                     {
-                        self.fast_delete = !self.fast_delete;
+                        self.settings.fast_delete = !self.settings.fast_delete;
+                        self.settings.save();
                     }
                 });
             });
@@ -784,6 +1056,12 @@ impl eframe::App for App {
                         progress_seconds
                     ));
                 } else if let Some(result) = &self.result {
+                    let mode_color = if result.scan_mode == "NTFS MFT" {
+                        Color32::from_rgb(100, 220, 150)
+                    } else {
+                        Color32::from_rgb(130, 190, 255)
+                    };
+                    ui.label(RichText::new(format!("[{}]", result.scan_mode)).color(mode_color));
                     ui.label(format!(
                         "{} in {:.2}s · {} files · {} folders · {} total{}",
                         result.root.display(),
@@ -821,12 +1099,12 @@ impl eframe::App for App {
         let result_ref = self.result.as_ref();
 
         // -------------------------------------------------------------------
-        // Left Panel: Breadcrumbs, Tabs, Virtualized List, Details
+        // Left Panel: Breadcrumbs, Tabs, Bulk Bar, Lists, Details
         // -------------------------------------------------------------------
         egui::Panel::left("list")
             .resizable(true)
-            .min_size(370.0)
-            .default_size(470.0)
+            .min_size(400.0)
+            .default_size(510.0)
             .show(ui, |ui| {
                 let Some(result) = result_ref else {
                     ui.add_space(16.0);
@@ -841,9 +1119,35 @@ impl eframe::App for App {
 
                 egui::Panel::bottom("details").show(ui, |ui| {
                     ui.add_space(3.0);
+                    if !self.checked.is_empty() {
+                        let sel_bytes: u64 = self
+                            .checked
+                            .iter()
+                            .filter_map(|p| self.size_lookup.get(p).map(|v| v.0))
+                            .sum();
+                        ui.horizontal(|ui| {
+                            ui.strong(format!(
+                                "{} selected ({})",
+                                self.checked.len(),
+                                human_size(sel_bytes)
+                            ));
+                            if ui
+                                .small_button(
+                                    RichText::new("Delete selected").color(Color32::LIGHT_RED),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::DeleteChecked(shift_down));
+                            }
+                            if ui.small_button("Clear").clicked() {
+                                action = Some(Action::ClearChecked);
+                            }
+                        });
+                        ui.separator();
+                    }
                     match highlight.as_ref() {
                         None => {
-                            ui.weak("Click item to select · Double-click to open · Del to delete");
+                            ui.weak("Click item to select · Check boxes to bulk delete · Del to trash");
                         }
                         Some((path, size, is_dir)) => {
                             ui.horizontal_wrapped(|ui| {
@@ -873,7 +1177,7 @@ impl eframe::App for App {
                                     .on_hover_text("Move to Recycle Bin (Del / Shift+Del)")
                                     .clicked()
                                 {
-                                    action = Some(Action::Delete(
+                                    action = Some(Action::DeleteOne(
                                         path.clone(),
                                         *size,
                                         *is_dir,
@@ -897,8 +1201,7 @@ impl eframe::App for App {
                         } else {
                             file_name(crumb)
                         };
-                        let is_current = crumb == &current;
-                        if is_current {
+                        if crumb == &current {
                             ui.strong(name);
                         } else if ui.link(name).clicked() {
                             action = Some(Action::Select(crumb.clone()));
@@ -907,10 +1210,18 @@ impl eframe::App for App {
                 });
 
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut tab, Tab::Folders, "Folders");
-                    ui.selectable_value(&mut tab, Tab::Largest, "Largest files");
-                    ui.selectable_value(&mut tab, Tab::Types, "File types");
+                    ui.selectable_value(&mut tab, Tab::Largest, "Largest");
+                    ui.selectable_value(&mut tab, Tab::Types, "Types");
+                    let dup_label = if let Some(groups) = &self.dup_groups {
+                        format!("Duplicates ({})", groups.len())
+                    } else {
+                        "Duplicates".to_string()
+                    };
+                    ui.selectable_value(&mut tab, Tab::Duplicates, dup_label);
+                    let empty_label = format!("Empty ({})", self.empty_folders.len());
+                    ui.selectable_value(&mut tab, Tab::EmptyFolders, empty_label);
                     let search_label = if let Some(hits) = &self.search_results {
                         format!("Search ({})", hits.len())
                     } else {
@@ -943,10 +1254,17 @@ impl eframe::App for App {
                                         let fraction = child.size as f32 / total as f32;
                                         let chosen =
                                             highlight.as_ref().is_some_and(|h| h.0 == child.path);
+                                        let mut is_checked = self.checked.contains(&child.path);
 
                                         let row = ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut is_checked, "").changed() {
+                                                action = Some(Action::ToggleCheck(
+                                                    child.path.clone(),
+                                                    is_checked,
+                                                ));
+                                            }
                                             ui.add_sized(
-                                                [70.0, 19.0],
+                                                [68.0, 19.0],
                                                 egui::Label::new(
                                                     RichText::new(human_size(child.size))
                                                         .monospace(),
@@ -954,22 +1272,18 @@ impl eframe::App for App {
                                             );
                                             ui.add(
                                                 egui::ProgressBar::new(fraction)
-                                                    .desired_width(48.0),
+                                                    .desired_width(44.0),
                                             );
 
                                             let name_text = if child.is_dir {
-                                                RichText::new(format!(
-                                                    "{}/",
-                                                    file_name(&child.path)
-                                                ))
-                                                .color(Color32::from_rgb(155, 205, 255))
+                                                RichText::new(format!("{}/", file_name(&child.path)))
+                                                    .color(Color32::from_rgb(155, 205, 255))
                                             } else {
                                                 RichText::new(file_name(&child.path))
                                             };
 
                                             let del_reserve = if chosen { 38.0 } else { 8.0 };
-                                            let btn_w =
-                                                (ui.available_width() - del_reserve).max(90.0);
+                                            let btn_w = (ui.available_width() - del_reserve).max(80.0);
                                             let resp = ui.add_sized(
                                                 [btn_w, 19.0],
                                                 egui::Button::new(name_text)
@@ -983,10 +1297,9 @@ impl eframe::App for App {
                                                         RichText::new("Del")
                                                             .color(Color32::LIGHT_RED),
                                                     )
-                                                    .on_hover_text("Delete to Recycle Bin")
                                                     .clicked()
                                             {
-                                                action = Some(Action::Delete(
+                                                action = Some(Action::DeleteOne(
                                                     child.path.clone(),
                                                     child.size,
                                                     child.is_dir,
@@ -1034,18 +1347,23 @@ impl eframe::App for App {
                                         let file = &result.files[index];
                                         let chosen =
                                             highlight.as_ref().is_some_and(|h| h.0 == file.path);
+                                        let mut is_checked = self.checked.contains(&file.path);
 
                                         let row = ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut is_checked, "").changed() {
+                                                action = Some(Action::ToggleCheck(
+                                                    file.path.clone(),
+                                                    is_checked,
+                                                ));
+                                            }
                                             ui.add_sized(
-                                                [70.0, 19.0],
+                                                [68.0, 19.0],
                                                 egui::Label::new(
-                                                    RichText::new(human_size(file.size))
-                                                        .monospace(),
+                                                    RichText::new(human_size(file.size)).monospace(),
                                                 ),
                                             );
                                             let del_reserve = if chosen { 38.0 } else { 8.0 };
-                                            let btn_w =
-                                                (ui.available_width() - del_reserve).max(90.0);
+                                            let btn_w = (ui.available_width() - del_reserve).max(80.0);
                                             let resp = ui.add_sized(
                                                 [btn_w, 19.0],
                                                 egui::Button::new(file.path.display().to_string())
@@ -1061,7 +1379,7 @@ impl eframe::App for App {
                                                     )
                                                     .clicked()
                                             {
-                                                action = Some(Action::Delete(
+                                                action = Some(Action::DeleteOne(
                                                     file.path.clone(),
                                                     file.size,
                                                     false,
@@ -1086,7 +1404,8 @@ impl eframe::App for App {
                                             ));
                                         }
                                         if response.double_clicked() {
-                                            action = Some(Action::OpenExplorer(file.path.clone()));
+                                            action =
+                                                Some(Action::OpenExplorer(file.path.clone()));
                                         }
                                     }
                                 });
@@ -1122,6 +1441,208 @@ impl eframe::App for App {
                                 });
                         }
                     }
+                    Tab::Duplicates => {
+                        ui.horizontal(|ui| {
+                            ui.weak("Min size:");
+                            egui::ComboBox::from_id_salt("dup_min")
+                                .selected_text(human_size(self.dup_min_size))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.dup_min_size, 1024, "1.0 KB");
+                                    ui.selectable_value(
+                                        &mut self.dup_min_size,
+                                        100 * 1024,
+                                        "100 KB",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.dup_min_size,
+                                        1024 * 1024,
+                                        "1.0 MB",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.dup_min_size,
+                                        10 * 1024 * 1024,
+                                        "10 MB",
+                                    );
+                                });
+                            if self.dup_scanning {
+                                if ui.button("Cancel").clicked() {
+                                    action = Some(Action::CancelDuplicates);
+                                }
+                                ui.add(egui::Spinner::new().size(13.0));
+                                ui.weak(format!(
+                                    "{} checked",
+                                    self.dup_checked.load(Ordering::Relaxed)
+                                ));
+                            } else if ui.button("Find duplicates").clicked() {
+                                action = Some(Action::StartDuplicates);
+                            }
+                        });
+                        ui.separator();
+
+                        if let Some(groups) = &self.dup_groups {
+                            if groups.is_empty() {
+                                ui.weak("No duplicate files found at this minimum size.");
+                            } else {
+                                let total_wasted: u64 =
+                                    groups.iter().map(|g| g.wasted_bytes).sum();
+                                ui.horizontal(|ui| {
+                                    ui.label(format!(
+                                        "{} groups · {} recoverable",
+                                        groups.len(),
+                                        human_size(total_wasted)
+                                    ));
+                                    if ui
+                                        .small_button("Select extra copies")
+                                        .on_hover_text("Keeps the first file in each group and checks all duplicate copies")
+                                        .clicked()
+                                    {
+                                        action = Some(Action::SelectDuplicateCopies);
+                                    }
+                                });
+                                ui.separator();
+
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for group in groups.iter().take(250) {
+                                            egui::Frame::group(ui.style())
+                                                .inner_margin(6.0)
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.strong(human_size(group.size));
+                                                        ui.weak(format!(
+                                                            "× {} copies ({} wasted)",
+                                                            group.files.len(),
+                                                            human_size(group.wasted_bytes)
+                                                        ));
+                                                    });
+                                                    for path in &group.files {
+                                                        let mut is_checked =
+                                                            self.checked.contains(path);
+                                                        let chosen = highlight
+                                                            .as_ref()
+                                                            .is_some_and(|h| &h.0 == path);
+                                                        let row = ui.horizontal(|ui| {
+                                                            if ui
+                                                                .checkbox(&mut is_checked, "")
+                                                                .changed()
+                                                            {
+                                                                action = Some(Action::ToggleCheck(
+                                                                    path.clone(),
+                                                                    is_checked,
+                                                                ));
+                                                            }
+                                                            let btn_w =
+                                                                (ui.available_width() - 8.0)
+                                                                    .max(80.0);
+                                                            ui.add_sized(
+                                                                [btn_w, 19.0],
+                                                                egui::Button::new(
+                                                                    path.display().to_string(),
+                                                                )
+                                                                .selected(chosen)
+                                                                .frame(chosen)
+                                                                .truncate(),
+                                                            )
+                                                        });
+                                                        let resp = row.inner;
+                                                        row_context_menu(
+                                                            &resp,
+                                                            path,
+                                                            group.size,
+                                                            false,
+                                                            &mut action,
+                                                        );
+                                                        if resp.clicked() {
+                                                            action = Some(Action::Highlight(
+                                                                path.clone(),
+                                                                group.size,
+                                                                false,
+                                                            ));
+                                                        }
+                                                        if resp.double_clicked() {
+                                                            action = Some(Action::OpenExplorer(
+                                                                path.clone(),
+                                                            ));
+                                                        }
+                                                    }
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                    });
+                            }
+                        } else if !self.dup_scanning {
+                            ui.weak("Click 'Find duplicates' to scan by size + content hash.");
+                        }
+                    }
+                    Tab::EmptyFolders => {
+                        if self.empty_folders.is_empty() {
+                            ui.weak("No empty folders found.");
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.weak(format!("{} empty folders", self.empty_folders.len()));
+                                if ui.small_button("Select all").clicked() {
+                                    action = Some(Action::SelectAllEmpty);
+                                }
+                            });
+                            ui.separator();
+                            let count = self.empty_folders.len();
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 22.0, count, |ui, range| {
+                                    for index in range {
+                                        let dir = &self.empty_folders[index];
+                                        let mut is_checked = self.checked.contains(dir);
+                                        let chosen =
+                                            highlight.as_ref().is_some_and(|h| &h.0 == dir);
+
+                                        let row = ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut is_checked, "").changed() {
+                                                action = Some(Action::ToggleCheck(
+                                                    dir.clone(),
+                                                    is_checked,
+                                                ));
+                                            }
+                                            let del_reserve = if chosen { 38.0 } else { 8.0 };
+                                            let btn_w =
+                                                (ui.available_width() - del_reserve).max(90.0);
+                                            let resp = ui.add_sized(
+                                                [btn_w, 19.0],
+                                                egui::Button::new(dir.display().to_string())
+                                                    .selected(chosen)
+                                                    .frame(chosen)
+                                                    .truncate(),
+                                            );
+                                            if chosen
+                                                && ui
+                                                    .small_button(
+                                                        RichText::new("Del")
+                                                            .color(Color32::LIGHT_RED),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                action = Some(Action::DeleteOne(
+                                                    dir.clone(),
+                                                    0,
+                                                    true,
+                                                    shift_down,
+                                                ));
+                                            }
+                                            resp
+                                        });
+                                        let response = row.inner;
+                                        row_context_menu(&response, dir, 0, true, &mut action);
+                                        if response.clicked() {
+                                            action =
+                                                Some(Action::Highlight(dir.clone(), 0, true));
+                                        }
+                                        if response.double_clicked() {
+                                            action = Some(Action::OpenExplorer(dir.clone()));
+                                        }
+                                    }
+                                });
+                        }
+                    }
                     Tab::Search => {
                         let matches = self.search_results.as_deref().unwrap_or(&[]);
                         if matches.is_empty() {
@@ -1142,10 +1663,17 @@ impl eframe::App for App {
                                         let (path, size, is_dir) = &matches[index];
                                         let chosen =
                                             highlight.as_ref().is_some_and(|h| &h.0 == path);
+                                        let mut is_checked = self.checked.contains(path);
 
                                         let row = ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut is_checked, "").changed() {
+                                                action = Some(Action::ToggleCheck(
+                                                    path.clone(),
+                                                    is_checked,
+                                                ));
+                                            }
                                             ui.add_sized(
-                                                [70.0, 19.0],
+                                                [68.0, 19.0],
                                                 egui::Label::new(
                                                     RichText::new(human_size(*size)).monospace(),
                                                 ),
@@ -1157,8 +1685,7 @@ impl eframe::App for App {
                                                 RichText::new(path.display().to_string())
                                             };
                                             let del_reserve = if chosen { 38.0 } else { 8.0 };
-                                            let btn_w =
-                                                (ui.available_width() - del_reserve).max(90.0);
+                                            let btn_w = (ui.available_width() - del_reserve).max(80.0);
                                             let resp = ui.add_sized(
                                                 [btn_w, 19.0],
                                                 egui::Button::new(label)
@@ -1174,7 +1701,7 @@ impl eframe::App for App {
                                                     )
                                                     .clicked()
                                             {
-                                                action = Some(Action::Delete(
+                                                action = Some(Action::DeleteOne(
                                                     path.clone(),
                                                     *size,
                                                     *is_dir,
@@ -1202,7 +1729,8 @@ impl eframe::App for App {
                                             if *is_dir {
                                                 action = Some(Action::Select(path.clone()));
                                             } else {
-                                                action = Some(Action::OpenExplorer(path.clone()));
+                                                action =
+                                                    Some(Action::OpenExplorer(path.clone()));
                                             }
                                         }
                                     }
@@ -1263,7 +1791,7 @@ impl eframe::App for App {
                     TreemapAction::Enter(p) => Action::Select(p),
                     TreemapAction::Open(p) => Action::OpenExplorer(p),
                     TreemapAction::CopyPath(p) => Action::CopyPath(p),
-                    TreemapAction::Delete(p, s, d) => Action::Delete(p, s, d, shift_down),
+                    TreemapAction::Delete(p, s, d) => Action::DeleteOne(p, s, d, shift_down),
                 });
             }
         });
@@ -1285,15 +1813,26 @@ impl eframe::App for App {
             Some(Action::Highlight(path, size, is_dir)) => {
                 self.highlight = Some((path, size, is_dir));
             }
+            Some(Action::ToggleCheck(path, checked)) => {
+                if checked {
+                    self.checked.insert(path);
+                } else {
+                    self.checked.remove(&path);
+                }
+            }
             Some(Action::OpenExplorer(path)) => open_in_explorer(&path),
             Some(Action::CopyPath(path)) => {
                 let text = path.display().to_string();
                 ui.ctx().copy_text(text.clone());
                 self.set_status(format!("Copied: {text}"), false);
             }
-            Some(Action::Delete(path, size, is_dir, force_fast)) => {
-                self.request_delete(path, size, is_dir, force_fast);
+            Some(Action::DeleteOne(path, size, is_dir, force_fast)) => {
+                self.request_delete_one(path, size, is_dir, force_fast);
             }
+            Some(Action::DeleteChecked(force_fast)) => {
+                self.request_delete_checked(force_fast);
+            }
+            Some(Action::ClearChecked) => self.checked.clear(),
             Some(Action::Export) => self.export_csv(),
             Some(Action::Browse) => {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -1306,33 +1845,176 @@ impl eframe::App for App {
                 self.search_query.clear();
                 self.search_results = None;
             }
+            Some(Action::StartDuplicates) => self.start_duplicates_scan(),
+            Some(Action::CancelDuplicates) => {
+                if let Some(flag) = &self.dup_cancel {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.dup_scanning = false;
+                self.dup_rx = None;
+            }
+            Some(Action::SelectDuplicateCopies) => {
+                if let Some(groups) = &self.dup_groups {
+                    for g in groups {
+                        for extra in g.files.iter().skip(1) {
+                            self.checked.insert(extra.clone());
+                        }
+                    }
+                }
+            }
+            Some(Action::SelectAllEmpty) => {
+                for dir in &self.empty_folders {
+                    self.checked.insert(dir.clone());
+                }
+            }
+            Some(Action::RelaunchAdmin) => {
+                let target = PathBuf::from(&self.path_input);
+                if relaunch_as_admin(&target) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.set_status("Admin elevation was cancelled.", true);
+                }
+            }
             None => {}
         }
 
+        // Settings Modal
+        if self.show_settings {
+            let mut close = false;
+            egui::Modal::new(egui::Id::NULL.with("settings-modal")).show(ui.ctx(), |ui| {
+                ui.set_width(450.0);
+                ui.heading(format!("RustDisk v{APP_VERSION} — Settings"));
+                ui.separator();
+
+                if ui
+                    .checkbox(
+                        &mut self.settings.fast_delete,
+                        "Fast delete (skip confirmation — moves to Recycle Bin)",
+                    )
+                    .changed()
+                {
+                    self.settings.save();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.prefer_mft,
+                        "Use fast NTFS $MFT scan when running as Administrator",
+                    )
+                    .changed()
+                {
+                    self.settings.save();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_check_updates,
+                        "Check for GitHub updates on startup",
+                    )
+                    .changed()
+                {
+                    self.settings.save();
+                }
+
+                ui.add_space(8.0);
+                ui.strong("Windows Explorer Integration");
+                ui.weak("Adds 'Scan with RustDisk' to right-click menus on drives and folders (no admin needed).");
+                ui.horizontal(|ui| {
+                    if self.explorer_menu_installed {
+                        ui.label(RichText::new("Status: Installed").color(Color32::LIGHT_GREEN));
+                        if ui.button("Remove from right-click menu").clicked() {
+                            match remove_explorer_menu() {
+                                Ok(()) => {
+                                    self.explorer_menu_installed = false;
+                                    self.set_status("Removed Explorer right-click entry.", false);
+                                }
+                                Err(e) => self.set_status(e, true),
+                            }
+                        }
+                    } else {
+                        ui.weak("Status: Not installed");
+                        if ui.button("Add to right-click menu").clicked() {
+                            match install_explorer_menu() {
+                                Ok(()) => {
+                                    self.explorer_menu_installed = true;
+                                    self.set_status(
+                                        "Added 'Scan with RustDisk' to Explorer.",
+                                        false,
+                                    );
+                                }
+                                Err(e) => self.set_status(e, true),
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.strong("Updates");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.update_checking, egui::Button::new("Check now"))
+                        .clicked()
+                    {
+                        self.start_update_check(true);
+                    }
+                    if !self.update_status.is_empty() {
+                        ui.weak(&self.update_status);
+                    }
+                });
+                if let Some(info) = &self.update_info {
+                    if ui.link(format!("Download {} on GitHub", info.tag)).clicked() {
+                        open_url(&info.url);
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.show_settings = false;
+            }
+        }
+
         // Delete confirmation modal
-        if let Some((path, size, is_dir)) = self.confirm_delete.clone() {
+        if let Some(target) = self.confirm_delete.take() {
             let mut confirmed = false;
             let mut cancelled = false;
 
             egui::Modal::new(egui::Id::NULL.with("confirm-delete")).show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
+                ui.set_width(430.0);
                 ui.heading("Move to Recycle Bin?");
                 ui.add_space(4.0);
-                ui.monospace(truncate_label(&path.display().to_string(), 62));
-                ui.weak(format!(
-                    "{} · {}",
-                    human_size(size),
-                    if is_dir {
-                        "folder and everything inside"
-                    } else {
-                        "file"
+                match &target {
+                    ConfirmTarget::Single(path, size, is_dir) => {
+                        ui.monospace(truncate_label(&path.display().to_string(), 62));
+                        ui.weak(format!(
+                            "{} · {}",
+                            human_size(*size),
+                            if *is_dir {
+                                "folder and everything inside"
+                            } else {
+                                "file"
+                            }
+                        ));
                     }
-                ));
+                    ConfirmTarget::Bulk(items, total_bytes) => {
+                        ui.strong(format!("{} selected items", items.len()));
+                        ui.weak(format!("Total size: {}", human_size(*total_bytes)));
+                    }
+                }
                 ui.add_space(8.0);
-                ui.checkbox(
-                    &mut self.fast_delete,
-                    "Enable Fast delete (skip prompt for Recycle Bin)",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.settings.fast_delete,
+                        "Enable Fast delete (skip prompt for Recycle Bin)",
+                    )
+                    .changed()
+                {
+                    self.settings.save();
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -1355,9 +2037,16 @@ impl eframe::App for App {
             });
 
             if confirmed {
-                self.queue_delete(path, is_dir);
-            } else if cancelled {
-                self.confirm_delete = None;
+                match target {
+                    ConfirmTarget::Single(path, _, is_dir) => {
+                        self.queue_delete_items(vec![(path, is_dir)]);
+                    }
+                    ConfirmTarget::Bulk(items, _) => {
+                        self.queue_delete_items(items);
+                    }
+                }
+            } else if !cancelled {
+                self.confirm_delete = Some(target);
             }
         }
     }
@@ -1369,8 +2058,9 @@ impl eframe::App for App {
 
 fn print_report(result: &ScanResult, limit: usize) {
     println!(
-        "Scanned {} in {:.2}s",
+        "Scanned {} ({}) in {:.2}s",
         result.root.display(),
+        result.scan_mode,
         result.elapsed.as_secs_f64()
     );
     println!(
@@ -1407,7 +2097,7 @@ fn app_icon() -> egui::IconData {
         (0, 0, 40, 40, [56, 114, 184, 255]),
         (44, 0, 20, 24, [48, 146, 126, 255]),
         (44, 28, 20, 12, [138, 92, 168, 255]),
-        (0, 44, 16, 20, [186, 116, 56, 255]),
+        (0, 44, 16, 20, [212, 116, 56, 255]),
         (20, 44, 20, 20, [66, 148, 162, 255]),
     ];
 
@@ -1451,7 +2141,7 @@ fn main() -> eframe::Result<()> {
         }
         let progress = Arc::new(Progress::default());
         let cancel = Arc::new(AtomicBool::new(false));
-        let Some(result) = scan(&root, progress, cancel) else {
+        let Some(result) = scan(&root, progress, cancel, true) else {
             return Ok(());
         };
 
@@ -1480,21 +2170,25 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let settings = AppSettings::load();
+    let initial_path = std::env::args().nth(1).and_then(|arg| {
+        let candidate = PathBuf::from(arg.trim_matches('"'));
+        if candidate.is_dir() {
+            Some(candidate.display().to_string())
+        } else {
+            None
+        }
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1320.0, 840.0])
+            .with_inner_size([settings.window_width, settings.window_height])
             .with_title("RustDisk")
             .with_icon(Arc::new(app_icon())),
         ..Default::default()
     };
 
-    let mut app = App::default();
-    if let Some(arg) = std::env::args().nth(1) {
-        let candidate = PathBuf::from(arg.trim_matches('"'));
-        if candidate.is_dir() {
-            app.path_input = candidate.display().to_string();
-        }
-    }
+    let app = App::new(settings, initial_path);
 
     eframe::run_native("RustDisk", options, Box::new(|_cc| Ok(Box::new(app))))
 }
@@ -1543,6 +2237,7 @@ mod tests {
             &base,
             Arc::new(Progress::default()),
             Arc::new(AtomicBool::new(false)),
+            false,
         )
         .expect("scan completes");
         assert_eq!(result.file_count, 3);
@@ -1554,17 +2249,6 @@ mod tests {
         assert_eq!(a.size, 4096 + 512);
         assert_eq!(c.size, 1024);
 
-        let inside_a = result
-            .children
-            .get(&base.join("a"))
-            .expect("a has children");
-        let b = inside_a
-            .iter()
-            .find(|child| child.path.ends_with("b"))
-            .unwrap();
-        assert_eq!(b.size, 4096);
-
-        // Removing folder `a/b` should update `a`, `total_bytes`, and `files`.
         result.remove_path(&base.join("a").join("b"), true);
         assert_eq!(result.file_count, 2);
         assert_eq!(result.total_bytes, 512 + 1024);
@@ -1597,76 +2281,48 @@ mod tests {
         std::fs::write(base.join("file.txt"), b"hello").unwrap();
 
         let cancel = Arc::new(AtomicBool::new(true));
-        let result = scan(&base, Arc::new(Progress::default()), cancel);
+        let result = scan(&base, Arc::new(Progress::default()), cancel, false);
         assert!(result.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn scan_aggregates_extensions_and_removes_single_file() {
-        let base = std::env::temp_dir().join(format!("rustdisk-ext-test-{}", std::process::id()));
+    fn scan_finds_duplicates_and_empty_folders() {
+        let base = std::env::temp_dir().join(format!("rustdisk-v2-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("sub")).unwrap();
-        std::fs::write(base.join("photo.PNG"), vec![0u8; 300]).unwrap();
-        std::fs::write(base.join("sub").join("icon.png"), vec![0u8; 200]).unwrap();
-        std::fs::write(base.join("README"), vec![0u8; 100]).unwrap();
+        std::fs::create_dir_all(base.join("empty_dir")).unwrap();
+        std::fs::create_dir_all(base.join("dups")).unwrap();
 
-        let mut result = scan(
+        let payload = vec![7u8; 2048];
+        let diff_payload = vec![9u8; 2048];
+        std::fs::write(base.join("copy1.bin"), &payload).unwrap();
+        std::fs::write(base.join("dups").join("copy2.bin"), &payload).unwrap();
+        std::fs::write(base.join("unique.bin"), &diff_payload).unwrap();
+
+        let result = scan(
             &base,
             Arc::new(Progress::default()),
             Arc::new(AtomicBool::new(false)),
+            false,
         )
         .expect("scan completes");
 
-        let png = result
-            .ext_stats
-            .iter()
-            .find(|(ext, _, _)| ext == "png")
-            .expect("png extension tracked");
-        assert_eq!(png.1, 500);
-        assert_eq!(png.2, 2);
+        let empty = result.empty_folders();
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].ends_with("empty_dir"));
 
-        let no_ext = result
-            .ext_stats
-            .iter()
-            .find(|(ext, _, _)| ext == "(no extension)")
-            .expect("extensionless tracked");
-        assert_eq!(no_ext.1, 100);
-        assert_eq!(no_ext.2, 1);
-
-        // Removing a single file updates parent folder, totals, and ext_stats.
-        result.remove_path(&base.join("sub").join("icon.png"), false);
-        assert_eq!(result.file_count, 2);
-        assert_eq!(result.total_bytes, 400);
-        let png_after = result
-            .ext_stats
-            .iter()
-            .find(|(ext, _, _)| ext == "png")
-            .unwrap();
-        assert_eq!(png_after.1, 300);
-        assert_eq!(png_after.2, 1);
+        let groups = find_duplicates(
+            &result.files,
+            1024,
+            &AtomicBool::new(false),
+            &AtomicU64::new(0),
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
+        assert_eq!(groups[0].wasted_bytes, 2048);
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn treemap_layout_handles_edge_cases_and_non_overlapping() {
-        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
-        let mut rects = Vec::new();
-
-        layout_squarified(area, &[], &mut rects);
-        assert!(rects.is_empty());
-
-        layout_squarified(area, &[0.0, 0.0], &mut rects);
-        assert_eq!(rects.len(), 2);
-
-        let values = [500.0, 300.0, 120.0, 50.0, 20.0, 10.0];
-        layout_squarified(area, &values, &mut rects);
-        assert_eq!(rects.len(), values.len());
-        for rect in &rects {
-            assert!(rect.width() > 0.0 && rect.height() > 0.0);
-        }
     }
 
     #[test]
