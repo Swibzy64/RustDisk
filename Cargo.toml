@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Fast Windows disk space analyzer with an interactive squarified treemap, written in Rust"
-keywords = ["disk-usage", "treemap", "wiztree", "windows", "storage"]
+keywords = ["disk-usage", "treemap", "analyzer", "windows", "storage"]
 categories = ["filesystem", "gui", "command-line-utilities"]
 
 [dependencies]
