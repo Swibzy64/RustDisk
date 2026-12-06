@@ -119,3 +119,16 @@ cargo run -- --scan "C:\Users" --find ".iso"
 - The GUI uses `eframe`/`egui` with virtualized list rendering (`ScrollArea::show_rows`) and a squarified treemap layout
 
 </details>
+
+## Compatibility
+
+| Requirement | Details |
+|---|---|
+| Operating System | Windows 10 / Windows 11 (x64) |
+| Filesystems | NTFS, FAT32, exFAT, network & removable drives |
+| Privileges | Standard user — **no administrator rights required** |
+| Deletion | Safe move to the Windows **Recycle Bin** |
+
+## Help
+
+[Releases](https://github.com/Swibzy64/RustDisk/releases) · [Report a bug](https://github.com/Swibzy64/RustDisk/issues/new) · [How it works](#how-it-works) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT License](LICENSE)
