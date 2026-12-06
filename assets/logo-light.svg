@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="72" viewBox="0 0 320 72" fill="none">
+  <rect x="4" y="4" width="64" height="64" rx="14" fill="#161A24"/>
+  <rect x="12" y="12" width="27" height="28" rx="4" fill="#3872B8"/>
+  <rect x="42" y="12" width="18" height="16" rx="4" fill="#30927E"/>
+  <rect x="42" y="31" width="18" height="9" rx="3" fill="#8A5CA8"/>
+  <rect x="12" y="43" width="18" height="17" rx="4" fill="#D47438"/>
+  <rect x="33" y="43" width="16" height="17" rx="4" fill="#4294A2"/>
+  <rect x="52" y="43" width="8" height="17" rx="3" fill="#A85466"/>
+  <text x="84" y="49" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="40" font-weight="700" letter-spacing="-0.8">RustDisk</text>
+</svg>
